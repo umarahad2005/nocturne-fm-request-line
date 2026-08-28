@@ -1,0 +1,229 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Nocturne FM: The Request Line - an always-on radio station that now takes
+  requests. Amazon EventBridge still wakes a producer Lambda on a schedule to
+  write, score, synthesize and publish an episode with nobody listening. A
+  listener can also call the request line, which wakes the same producer
+  asynchronously for a short dedication without disturbing the schedule.
+
+Parameters:
+  StationName:
+    Type: String
+    Default: Nocturne FM
+  CityName:
+    Type: String
+    Default: Karachi
+  CityLat:
+    Type: String
+    Default: "24.8607"
+  CityLon:
+    Type: String
+    Default: "67.0011"
+  CityUtcOffset:
+    Type: String
+    Default: "5"
+    Description: Hours ahead of UTC, used only to tell the station what time it feels like.
+  Schedule:
+    Type: String
+    Default: rate(2 hours)
+    Description: How often the station goes to air on its own. Use rate(12 hours) after the challenge weekend.
+  ScheduleLabel:
+    Type: String
+    Default: every 2 hours
+  ScheduleMinutes:
+    Type: String
+    Default: "120"
+    Description: Must match Schedule. Drives the countdown on the desk.
+  VoiceId:
+    Type: String
+    Default: Ruth
+    Description: An Amazon Polly generative voice (Ruth, Danielle, Stephen, Matthew, Kajal...).
+  LlmProvider:
+    Type: String
+    Default: gemini
+    AllowedValues: [gemini, bedrock, offline]
+    Description: >
+      Where the show gets written. Flip to bedrock once this account's
+      account-level Bedrock restriction is lifted; no code change needed.
+  GeminiParam:
+    Type: String
+    Default: /nocturne/gemini-api-key
+    Description: SSM SecureString parameter holding the Gemini API key.
+  GeminiModel:
+    Type: String
+    Default: gemini-3.6-flash
+  ModelId:
+    Type: String
+    Default: global.amazon.nova-2-lite-v1:0
+    Description: Amazon Bedrock model used when LlmProvider is bedrock.
+  LiveRequests:
+    Type: String
+    Default: "1"
+    AllowedValues: ["0", "1"]
+    Description: Set to 0 to close the request line and leave only the board.
+  LivePerListener:
+    Type: String
+    Default: "3"
+    Description: Dedications one listener may request per hour.
+  LivePerStation:
+    Type: String
+    Default: "40"
+    Description: Dedications the whole station will cut per hour. The bill stops here.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref StationTable
+        STATION_NAME: !Ref StationName
+        CITY_NAME: !Ref CityName
+        SCHEDULE_LABEL: !Ref ScheduleLabel
+        SCHEDULE_MINUTES: !Ref ScheduleMinutes
+        LIVE_PER_LISTENER: !Ref LivePerListener
+        LIVE_PER_STATION: !Ref LivePerStation
+
+Resources:
+  StationTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      # Requests expire after 30 days and throttle counters after two hours, so
+      # the rate limiter cleans up after itself and is never swept manually.
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # Episodes are public objects because the article needs a link that still
+  # works in a month; presigned URLs expire and would break the submission.
+  AudioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+
+  AudioBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AudioBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicReadEpisodes
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${AudioBucket.Arn}/episodes/*"
+
+  BroadcastFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: broadcast.handler
+      CodeUri: src/
+      # Synthesizing ~2 minutes of music sample-by-sample in pure Python is the
+      # slow part; memory buys CPU, and CPU buys a shorter render. It is also
+      # what keeps a live dedication under a minute rather than over two.
+      MemorySize: 1769
+      Timeout: 300
+      Environment:
+        Variables:
+          AUDIO_BUCKET: !Ref AudioBucket
+          AUDIO_BASE_URL: !Sub "https://${AudioBucket}.s3.${AWS::Region}.amazonaws.com"
+          CITY_LAT: !Ref CityLat
+          CITY_LON: !Ref CityLon
+          CITY_UTC_OFFSET: !Ref CityUtcOffset
+          VOICE_ID: !Ref VoiceId
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_PARAM: !Ref GeminiParam
+          GEMINI_MODEL: !Ref GeminiModel
+          MODEL_ID: !Ref ModelId
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StationTable
+        - S3WritePolicy:
+            BucketName: !Ref AudioBucket
+        - Statement:
+            - Sid: SpeakAndRead
+              Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+                - comprehend:DetectSentiment
+              Resource: "*"
+            - Sid: ReadApiKey
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiParam}"
+            - Sid: InvokeBedrockWhenAllowed
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+      Events:
+        OnAir:
+          Type: Schedule
+          Properties:
+            # Derived from the stack name so this station can run alongside the
+            # August one in the same account without fighting over the rule.
+            Name: !Sub "${AWS::StackName}-on-air"
+            Description: Wakes the station so a new episode exists before anyone asks for one
+            Schedule: !Ref Schedule
+            Enabled: true
+
+  StationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: station.handler
+      CodeUri: src/
+      MemorySize: 256
+      # Stays a small, fast web tier. It never renders audio itself; the request
+      # line is an async invoke, so this timeout is never the constraint.
+      Timeout: 15
+      Environment:
+        Variables:
+          BROADCAST_FUNCTION: !Ref BroadcastFunction
+          LIVE_REQUESTS: !Ref LiveRequests
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StationTable
+        - LambdaInvokePolicy:
+            FunctionName: !Ref BroadcastFunction
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: [GET, POST, HEAD]
+          AllowHeaders: [content-type]
+
+Outputs:
+  StationUrl:
+    Description: The live desk and the request line. Put this in the Builder Center article.
+    Value: !GetAtt StationFunctionUrl.FunctionUrl
+  BroadcastFunctionName:
+    Description: Invoke once after deploy so episode 1 exists immediately.
+    Value: !Ref BroadcastFunction
+  AudioBucketName:
+    Value: !Ref AudioBucket
+  TableName:
+    Value: !Ref StationTable

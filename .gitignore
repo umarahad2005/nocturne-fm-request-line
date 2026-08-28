@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.env
+.idea/
+.vscode/
+
+# build + deploy artifacts
+.aws-sam/
+samconfig.toml
+packaged.yaml
+
+# locally rehearsed episodes
+out/
+*.wav
